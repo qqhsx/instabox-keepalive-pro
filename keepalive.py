@@ -111,6 +111,13 @@ def collect_accounts():
 
 def list_machines(key):
     code, body = http("GET", "/v1/machines", key)
+    if code == 401:
+        # 密钥失效/被吊销：这是致命错误，必须显式暴露，不能再被吞成普通 error 造成"假绿"
+        raise RuntimeError(
+            "API key 无效或已被吊销（401）。请到 https://dashboard.instabox.sh/api-keys "
+            "创建新的 API key，并更新 GitHub 仓库 Settings → Secrets and variables → Actions "
+            "中的 INSTABOX_API_KEY。" + body[:160]
+        )
     if code != 200:
         raise RuntimeError(f"GET /v1/machines -> {code}: {body[:200]}")
     try:
@@ -347,6 +354,11 @@ def run_once():
     for r in all_results:
         summary[r] = summary.get(r, 0) + 1
     log(f"本轮汇总: {summary or '无账号'}")
+    # 关键：只要本轮出现 error（如 API key 被吊销），就非零退出，
+    # 让 GitHub Actions 明确标红，避免"看起来 success、实际一次都没成功"的假象。
+    if summary.get("error"):
+        log("❌ 本轮存在失败项，以非零状态退出（请检查上面的错误日志）")
+        sys.exit(1)
 
 
 def run_status():
