@@ -44,6 +44,9 @@ jobs:
           INSTABOX_LEASE_TTL: ${{ vars.INSTABOX_LEASE_TTL }}
           INSTABOX_RENEW_EVERY: ${{ vars.INSTABOX_RENEW_EVERY }}
           INSTABOX_ROTATE_BEFORE_MIN: ${{ vars.INSTABOX_ROTATE_BEFORE_MIN }}
+          INSTABOX_USE_CMD: ${{ vars.INSTABOX_USE_CMD }}
+          INSTABOX_AUTO_RESUME: ${{ vars.INSTABOX_AUTO_RESUME }}
+          INSTABOX_API_URL: ${{ vars.INSTABOX_API_URL }}
           INSTABOX_KEEP_WINDOW: ${{ vars.INSTABOX_KEEP_WINDOW }}
         run: python3 keepalive.py "${{ inputs.mode || 'loop' }}" 50
 

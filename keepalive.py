@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""instabox-keepalive-pro — InstaBox 云机器保活（GitHub Actions / 任意 VPS 通用）
+"""instabox-keepalive-pro — InstaBox 免费档云机器保活（GitHub Actions / 任意 VPS 通用）
 
-核心能力：
-1. Activity Lease 官方租约续期，防 30 分钟空闲休眠
-2. 409 machine_not_running 自动唤醒（resume/start 兜底）再续租
-3. 8 小时强制上限智能轮换：剩余运行时间不足时主动 suspend→resume，
-   无冷却重置计时（现有项目只会干等 machine_cooldown）
-4. 多账号支持：INSTABOX_API_KEY 逗号分隔，或 INSTABOX_API_KEY_N 分位
-5. 可选保活时间窗（北京时间），窗口外自动释放租约让机器休眠、清零阶梯冷却计数
+核心机制（官方文档 2026-12 实测确认）：
+- 免费档每次运行从 maxRunMinutes=120 起算。快到点时（剩 5 分钟）平台回看
+  "过去 30 分钟真实使用分钟数"决定延长：>=5 分钟 -> +120；1~4 分钟 -> +30；
+  0 -> 到点强制暂停并进入阶梯冷却。单轮上限 480 分钟。
+- Activity Lease 和 wake 只防"空闲暂停"，**不算真实使用**，无法延长运行时长。
+- exec 命令、文件访问、端口请求、SSH/终端流量、CPU 负载才算真实使用。
+- 达到 max-run 上限的暂停有阶梯冷却（第2次 60-75 分钟，第3次 120-135 分钟）；
+  手动 suspend->resume 无冷却，且重置阶梯计数与 runStartedAt 计时。
+
+因此本脚本三重保险：
+1. 每轮 exec 一条轻量命令产生"真实使用"，驱动平台自动延长上限（120->480）；
+2. 每轮续租 Activity Lease，防 30 分钟空闲暂停；
+3. 剩余额度低于阈值时主动 suspend->resume（无冷却）重置计时，兜底防强制暂停。
 
 仅使用 Python 标准库，Python >= 3.8。
 """
@@ -27,9 +33,7 @@ def log(msg):
 
 def _env(name, default):
     """读取环境变量；未设置或为空字符串时返回默认值。
-
-    GitHub Actions 中 `${{ vars.X }}` 对未定义变量会产生空字符串，
-    必须把空值当作未设置处理，否则 int("") 会直接崩溃。
+    GitHub Actions 中 `${{ vars.X }}` 对未定义变量会产生空字符串，必须当作未设置。
     """
     v = os.environ.get(name)
     if v is None or v.strip() == "":
@@ -47,16 +51,16 @@ def _env_int(name, default):
 
 API_BASE = _env("INSTABOX_API_URL", "https://api.instabox.sh").rstrip("/")
 LEASE_NAME = _env("INSTABOX_LEASE", "keepalive")
-LEASE_TTL = _env_int("INSTABOX_LEASE_TTL", 900)          # 30-3600
-RENEW_EVERY = _env_int("INSTABOX_RENEW_EVERY", 600)      # 续租间隔秒
+LEASE_TTL = _env_int("INSTABOX_LEASE_TTL", 900)       # 30-3600 秒
+RENEW_EVERY = _env_int("INSTABOX_RENEW_EVERY", 300)   # 5 分钟一轮：30 分钟窗口内 >=5 次使用
 AUTO_RESUME = _env("INSTABOX_AUTO_RESUME", "1") == "1"
-ROTATE_BEFORE_MIN = _env_int("INSTABOX_ROTATE_BEFORE_MIN", 20)
-MAX_RUN_MIN = _env_int("INSTABOX_MAX_RUN_MINUTES", 480)
-KEEP_WINDOW = _env("INSTABOX_KEEP_WINDOW", "")           # 北京时间小时, 如 9-23
+# 剩余额度低于此值就主动 suspend->resume（无冷却重置）。留足余量给轮换操作。
+ROTATE_BEFORE_MIN = _env_int("INSTABOX_ROTATE_BEFORE_MIN", 15)
+USE_CMD = _env("INSTABOX_USE_CMD", "true")            # 产生"真实使用"的轻量命令
+KEEP_WINDOW = _env("INSTABOX_KEEP_WINDOW", "")        # 北京时间小时, 如 9-23
 POLL_GAP = _env_int("INSTABOX_WAKE_GAP", 5)
 POLL_TRIES = _env_int("INSTABOX_WAKE_TRIES", 12)
 
-MAX_RUN_SEC = MAX_RUN_MIN * 60
 BEIJING_TZ = timezone(timedelta(hours=8))
 
 
@@ -68,7 +72,7 @@ def http(method, path, key, body=None, timeout=30):
         headers={
             "X-API-Key": key,
             "Content-Type": "application/json",
-            "User-Agent": "instabox-keepalive-pro/1.0",
+            "User-Agent": "instabox-keepalive-pro/2.0",
         },
     )
     try:
@@ -83,11 +87,13 @@ def http(method, path, key, body=None, timeout=30):
 def parse_iso(ts):
     if not ts:
         return None
-    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
 
 
 def collect_accounts():
-    """收集账号配置：INSTABOX_API_KEY 逗号分隔 + INSTABOX_API_KEY_N 占位。"""
     slots = {}
     raw = os.environ.get("INSTABOX_API_KEY", "")
     for i, k in enumerate([x.strip() for x in raw.split(",") if x.strip()]):
@@ -125,16 +131,37 @@ def machine_id(m):
     return m.get("id") or m.get("machineId") or ""
 
 
-def remaining_run_sec(m):
-    """机器本次连续运行还剩多少秒；未知返回 None。"""
+def run_elapsed_sec(m):
+    """本次连续运行已持续多少秒；未知返回 None。"""
     started = parse_iso(m.get("runStartedAt") or m.get("startedAt"))
     if not started:
         return None
-    elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-    return max(0, MAX_RUN_SEC - elapsed)
+    return max(0, (datetime.now(timezone.utc) - started).total_seconds())
 
 
-def wait_state(key, mid, wanted, tries=POLL_TRIES):
+def remaining_run_sec(m):
+    """本次运行还剩多少秒。用平台下发的 maxRunMinutes（从 runStartedAt 起算）。"""
+    max_run = m.get("maxRunMinutes")
+    started = parse_iso(m.get("runStartedAt") or m.get("startedAt"))
+    if max_run and started and int(max_run) > 0:
+        elapsed = (datetime.now(timezone.utc) - started).total_seconds()
+        return max(0, float(max_run) * 60 - elapsed)
+    return None
+
+
+def get_machine(key, mid):
+    code, body = http("GET", f"/v1/machines/{mid}", key)
+    if code != 200:
+        return None
+    try:
+        m = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    return m if isinstance(m, dict) else None
+
+
+def wait_state(key, mid, wanted, tries=None):
+    tries = tries or POLL_TRIES
     for _ in range(tries):
         time.sleep(POLL_GAP)
         code, body = http("GET", f"/v1/machines/{mid}", key)
@@ -150,24 +177,26 @@ def wait_state(key, mid, wanted, tries=POLL_TRIES):
     return None
 
 
-def rotate_machine(key, mid):
-    """主动 suspend -> resume 重置 8 小时计时（手动暂停无冷却，停机约 10 秒）。"""
-    log(f"  [{mid}] 接近 {MAX_RUN_MIN} 分钟上限，主动轮换 suspend->resume")
-    code, body = http("POST", f"/v1/machines/{mid}/suspend", key)
-    log(f"  [{mid}] suspend -> {code} {body[:120]}")
-    wait_state(key, mid, {"suspended", "stopped"})
-    code, body = http("POST", f"/v1/machines/{mid}/resume", key)
-    if code not in (200, 201, 202):
-        code, body = http("POST", f"/v1/machines/{mid}/start", key)
-    log(f"  [{mid}] resume -> {code} {body[:120]}")
-    m = wait_state(key, mid, {"running"})
-    if m:
-        log(f"  [{mid}] 轮换完成，计时已重置")
-    return m
+def touch_usage(key, mid):
+    """产生"真实使用"：通过 exec 执行轻量命令。这是延长 maxRunMinutes 的唯一有效手段。
+    实测端点：POST /v1/machines/{id}/exec  body={"cmd": "..."} -> 200
+    """
+    code, body = http("POST", f"/v1/machines/{mid}/exec", key, {"cmd": USE_CMD})
+    return code, body
+
+
+def lease(key, mid):
+    """Activity Lease：只防空闲暂停，不延长运行时长。"""
+    return http("PUT", f"/v1/machines/{mid}/activity-leases/{LEASE_NAME}", key,
+                {"ttlSeconds": LEASE_TTL})
+
+
+def release_lease(key, mid):
+    return http("DELETE", f"/v1/machines/{mid}/activity-leases/{LEASE_NAME}", key)
 
 
 def wake_machine(key, mid, state):
-    """机器被挂起/停止时尝试唤醒。"""
+    """机器被挂起/停止时唤醒。手动暂停的机器必须 resume/start，wake 无效。"""
     if state == "stopped":
         code, body = http("POST", f"/v1/machines/{mid}/start", key)
     else:
@@ -178,26 +207,46 @@ def wake_machine(key, mid, state):
     return wait_state(key, mid, {"running"})
 
 
-def lease(key, mid):
-    return http("PUT", f"/v1/machines/{mid}/activity-leases/{LEASE_NAME}", key,
-                {"ttlSeconds": LEASE_TTL})
-
-
-def release_lease(key, mid):
-    return http("DELETE", f"/v1/machines/{mid}/activity-leases/{LEASE_NAME}", key)
+def rotate_machine(key, mid):
+    """主动 suspend->resume：手动暂停无冷却、重置阶梯计数与 runStartedAt 计时。"""
+    log(f"  [{mid}] 剩余额度不足，主动 suspend->resume 重置计时（无冷却）")
+    code, body = http("POST", f"/v1/machines/{mid}/suspend", key)
+    log(f"  [{mid}] suspend -> {code} {body[:120]}")
+    if code not in (200, 201, 202):
+        # 兼容可能的 /pause 端点
+        code, body = http("POST", f"/v1/machines/{mid}/pause", key)
+        log(f"  [{mid}] pause -> {code} {body[:120]}")
+    wait_state(key, mid, {"suspended", "stopped"}, tries=8)
+    code, body = http("POST", f"/v1/machines/{mid}/resume", key)
+    if code not in (200, 201, 202):
+        code, body = http("POST", f"/v1/machines/{mid}/start", key)
+    log(f"  [{mid}] resume -> {code} {body[:120]}")
+    m = wait_state(key, mid, {"running"})
+    if m:
+        log(f"  [{mid}] ✅ 轮换完成，计时已重置")
+    return m
 
 
 def handle_machine(key, acct_no, m):
     mid = machine_id(m)
+    detail = get_machine(key, mid)
+    if detail:
+        m = detail
     state = (m.get("state") or "unknown").lower()
     rem = remaining_run_sec(m)
+    elapsed = run_elapsed_sec(m)
+    rem_str = f"{int(rem / 60)}min" if rem is not None else "?"
+    el_str = f"{int(elapsed / 60)}min" if elapsed is not None else "?"
+    log(f"  [{mid}] state={state} 已运行={el_str} 上限={m.get('maxRunMinutes', '?')}min "
+        f"剩余={rem_str} 冷却至={m.get('cooldownUntil', '无')}")
 
-    if state == "suspended" and m.get("cooldownUntil"):
-        cd = parse_iso(m["cooldownUntil"])
-        if cd and cd > datetime.now(timezone.utc):
-            log(f"  [{mid}] 冷却中，至 {cd.isoformat()}，本轮跳过")
-            return "cooldown"
+    # 冷却中（max-run 暂停导致）：等冷却结束，本轮无法操作
+    cd = parse_iso(m.get("cooldownUntil"))
+    if state != "running" and cd and cd > datetime.now(timezone.utc):
+        log(f"  [{mid}] 冷却中至 {cd.isoformat()}，本轮跳过")
+        return "cooldown"
 
+    # 唤醒（手动暂停的机器需要 resume/start）
     if state != "running":
         if not AUTO_RESUME:
             log(f"  [{mid}] 状态 {state}，AUTO_RESUME=0 跳过")
@@ -206,20 +255,37 @@ def handle_machine(key, acct_no, m):
         if not m:
             log(f"  [{mid}] 唤醒失败，本轮跳过")
             return "wake_failed"
+        m = get_machine(key, mid) or m
         mid = machine_id(m)
         state = "running"
         rem = remaining_run_sec(m)
 
+    # 保险 3：剩余额度不足 -> 主动轮换（无冷却重置）
     if rem is not None and rem < ROTATE_BEFORE_MIN * 60:
-        m = rotate_machine(key, mid)
-        if m:
-            mid, rem = machine_id(m), remaining_run_sec(m)
+        log(f"  [{mid}] 剩余 {int(rem / 60)}min < {ROTATE_BEFORE_MIN}min，触发主动轮换")
+        old_started = m.get("runStartedAt")
+        r = rotate_machine(key, mid)
+        if r:
+            m = get_machine(key, mid) or r
+            mid = machine_id(m)
+            rem = remaining_run_sec(m)
+            new_started = m.get("runStartedAt")
+            if old_started and new_started == old_started:
+                log(f"  [{mid}] ⚠️ 轮换后 runStartedAt 未变化，请检查日志")
+            else:
+                log(f"  [{mid}] 轮换成功，新 runStartedAt={new_started}")
 
+    # 保险 1：产生真实使用（驱动平台延长上限）—— 这是防 max-run 的核心
+    uc, ub = touch_usage(key, mid)
+    usage_ok = uc in (200, 201, 202)
+    log(f"  [{mid}] 使用探针 exec -> {uc}" + ("" if usage_ok else f" {ub[:120]}"))
+
+    # 保险 2：续租 Activity Lease（防 30 分钟空闲暂停）
     code, body = lease(key, mid)
     if code in (200, 201):
-        rem_str = f"{int(rem/60)}min" if rem is not None else "?"
-        log(f"  [{mid}] 续租成功 ttl={LEASE_TTL}s 剩余运行额度={rem_str}")
-        return "ok"
+        rem_str = f"{int(rem / 60)}min" if rem is not None else "?"
+        log(f"  [{mid}] 续租成功 ttl={LEASE_TTL}s 剩余={rem_str}")
+        return "ok" if usage_ok else "lease_only"
     if code == 409:
         m2 = wait_state(key, mid, {"running"}, tries=2)
         if m2:
@@ -234,7 +300,6 @@ def handle_machine(key, acct_no, m):
 
 
 def in_keep_window():
-    """北京时间窗口，如 9-23 表示 9:00-22:59 保活；留空 = 全天。"""
     if not KEEP_WINDOW:
         return True
     try:
@@ -245,7 +310,7 @@ def in_keep_window():
     h = datetime.now(BEIJING_TZ).hour
     if lo <= hi:
         return lo <= h < hi
-    return h >= lo or h < hi  # 跨夜窗口
+    return h >= lo or h < hi
 
 
 def process_account(acct):
@@ -289,9 +354,9 @@ def run_status():
         log(f"账号 {acct['no']}")
         for m in pick_machines(list_machines(acct["key"]), acct["machine"]):
             rem = remaining_run_sec(m)
-            rem_str = f"{int(rem/60)} 分钟" if rem is not None else "未知"
+            rem_str = f"{int(rem / 60)} 分钟" if rem is not None else "未知"
             log(f"  {m.get('name')} id={machine_id(m)} state={m.get('state')} "
-                f"剩余运行额度={rem_str} cooldownUntil={m.get('cooldownUntil')}")
+                f"上限={m.get('maxRunMinutes')}min 剩余={rem_str} cooldownUntil={m.get('cooldownUntil')}")
 
 
 def run_release():
@@ -299,6 +364,25 @@ def run_release():
         for m in pick_machines(list_machines(acct["key"]), acct["machine"]):
             code, _ = release_lease(acct["key"], machine_id(m))
             log(f"账号{acct['no']} {machine_id(m)} 释放租约 -> {code}")
+
+
+def run_diag():
+    """只读诊断：打印 API 真实字段与推算（不改动机器）。"""
+    for acct in collect_accounts():
+        log(f"账号 {acct['no']}")
+        for m in pick_machines(list_machines(acct["key"]), acct["machine"]):
+            mid = machine_id(m)
+            log(f"  列表字段: {sorted(m.keys())}")
+            detail = get_machine(acct["key"], mid)
+            if detail:
+                log(f"  详情字段: {sorted(detail.keys())}")
+                for k in ("state", "runStartedAt", "startedAt", "maxRunMinutes",
+                          "cooldownUntil", "autoSuspendedAt"):
+                    if k in detail:
+                        log(f"    {k} = {detail[k]}")
+                log(f"  推算: 已运行={run_elapsed_sec(detail)}s 剩余={remaining_run_sec(detail)}s")
+            else:
+                log(f"  详情读取失败（GET /v1/machines/{mid}）")
 
 
 def main():
@@ -326,16 +410,19 @@ def _main():
         run_release()
     elif mode == "once":
         run_once()
+    elif mode == "diag":
+        run_diag()
     elif mode == "loop":
         minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 50
         deadline = time.time() + minutes * 60
-        log(f"循环模式：运行 {minutes} 分钟，每 {RENEW_EVERY}s 续租一次")
+        log(f"循环模式：运行 {minutes} 分钟，每 {RENEW_EVERY}s 一轮 "
+            f"（exec 使用探针 + 续租 + 低额度轮换）")
         while time.time() < deadline:
             run_once()
             if time.time() + RENEW_EVERY < deadline:
                 time.sleep(min(RENEW_EVERY, deadline - time.time()))
     else:
-        print(f"未知模式: {mode}（可用: loop/once/status/release）", file=sys.stderr)
+        print(f"未知模式: {mode}（可用: loop/once/status/release/diag）", file=sys.stderr)
         sys.exit(2)
 
 
