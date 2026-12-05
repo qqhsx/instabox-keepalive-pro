@@ -20,23 +20,44 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-API_BASE = os.environ.get("INSTABOX_API_URL", "https://api.instabox.sh").rstrip("/")
-LEASE_NAME = os.environ.get("INSTABOX_LEASE", "keepalive")
-LEASE_TTL = int(os.environ.get("INSTABOX_LEASE_TTL", "900"))          # 30-3600
-RENEW_EVERY = int(os.environ.get("INSTABOX_RENEW_EVERY", "600"))      # 续租间隔秒
-AUTO_RESUME = os.environ.get("INSTABOX_AUTO_RESUME", "1") == "1"
-ROTATE_BEFORE_MIN = int(os.environ.get("INSTABOX_ROTATE_BEFORE_MIN", "20"))
-MAX_RUN_MIN = int(os.environ.get("INSTABOX_MAX_RUN_MINUTES", "480"))
-KEEP_WINDOW = os.environ.get("INSTABOX_KEEP_WINDOW", "")              # 北京时间小时, 如 9-23
-POLL_GAP = int(os.environ.get("INSTABOX_WAKE_GAP", "5"))
-POLL_TRIES = int(os.environ.get("INSTABOX_WAKE_TRIES", "12"))
-
-MAX_RUN_SEC = MAX_RUN_MIN * 60
-BEIJING_TZ = timezone(timedelta(hours=8))
-
 
 def log(msg):
     print(f"[{datetime.now(timezone.utc).strftime('%m-%d %H:%M:%S')}Z] {msg}", flush=True)
+
+
+def _env(name, default):
+    """读取环境变量；未设置或为空字符串时返回默认值。
+
+    GitHub Actions 中 `${{ vars.X }}` 对未定义变量会产生空字符串，
+    必须把空值当作未设置处理，否则 int("") 会直接崩溃。
+    """
+    v = os.environ.get(name)
+    if v is None or v.strip() == "":
+        return default
+    return v.strip()
+
+
+def _env_int(name, default):
+    try:
+        return int(_env(name, str(default)))
+    except ValueError:
+        log(f"环境变量 {name} 不是数字，使用默认值 {default}")
+        return default
+
+
+API_BASE = _env("INSTABOX_API_URL", "https://api.instabox.sh").rstrip("/")
+LEASE_NAME = _env("INSTABOX_LEASE", "keepalive")
+LEASE_TTL = _env_int("INSTABOX_LEASE_TTL", 900)          # 30-3600
+RENEW_EVERY = _env_int("INSTABOX_RENEW_EVERY", 600)      # 续租间隔秒
+AUTO_RESUME = _env("INSTABOX_AUTO_RESUME", "1") == "1"
+ROTATE_BEFORE_MIN = _env_int("INSTABOX_ROTATE_BEFORE_MIN", 20)
+MAX_RUN_MIN = _env_int("INSTABOX_MAX_RUN_MINUTES", 480)
+KEEP_WINDOW = _env("INSTABOX_KEEP_WINDOW", "")           # 北京时间小时, 如 9-23
+POLL_GAP = _env_int("INSTABOX_WAKE_GAP", 5)
+POLL_TRIES = _env_int("INSTABOX_WAKE_TRIES", 12)
+
+MAX_RUN_SEC = MAX_RUN_MIN * 60
+BEIJING_TZ = timezone(timedelta(hours=8))
 
 
 def http(method, path, key, body=None, timeout=30):
@@ -86,7 +107,10 @@ def list_machines(key):
     code, body = http("GET", "/v1/machines", key)
     if code != 200:
         raise RuntimeError(f"GET /v1/machines -> {code}: {body[:200]}")
-    data = json.loads(body)
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"GET /v1/machines 返回非 JSON（前 120 字符）: {body[:120]}")
     return data if isinstance(data, list) else data.get("machines", data.get("items", []))
 
 
@@ -114,8 +138,11 @@ def wait_state(key, mid, wanted, tries=POLL_TRIES):
     for _ in range(tries):
         time.sleep(POLL_GAP)
         code, body = http("GET", f"/v1/machines/{mid}", key)
-        if code == 200:
-            m = json.loads(body)
+        try:
+            m = json.loads(body) if code == 200 else {}
+        except json.JSONDecodeError:
+            m = {}
+        if isinstance(m, dict) and m:
             state = (m.get("state") or "").lower()
             if state in wanted:
                 return m
@@ -275,9 +302,23 @@ def run_release():
 
 
 def main():
+    try:
+        _main()
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        log("发生未处理异常，堆栈如下（请把这段日志发给维护者）：")
+        traceback.print_exc()
+        sys.exit(1)
+
+
+def _main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "loop"
     if not collect_accounts():
-        print("错误：未配置 INSTABOX_API_KEY（或 INSTABOX_API_KEY_N）", file=sys.stderr)
+        print("错误：未配置 INSTABOX_API_KEY。", file=sys.stderr)
+        print("到 GitHub 仓库 Settings → Secrets and variables → Actions，", file=sys.stderr)
+        print("添加 Secret：Name=INSTABOX_API_KEY，Value=ibk_ 开头的 InstaBox 密钥。", file=sys.stderr)
         sys.exit(2)
     if mode == "status":
         run_status()

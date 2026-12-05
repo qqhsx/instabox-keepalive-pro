@@ -26,6 +26,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 检查 Secret 配置
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+        run: |
+          if [ -z "$INSTABOX_API_KEY" ]; then
+            echo "::error::缺少 Secret INSTABOX_API_KEY —— 请到仓库 Settings → Secrets and variables → Actions → New repository secret，Name 填 INSTABOX_API_KEY，Value 填 ibk_ 开头的 InstaBox 密钥"
+            exit 1
+          fi
+          echo "Secret 已配置（ibk_...${INSTABOX_API_KEY: -4}）"
+
       - name: Run keepalive
         env:
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
