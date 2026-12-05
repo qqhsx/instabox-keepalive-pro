@@ -1,0 +1,53 @@
+name: instabox-keepalive
+
+on:
+  schedule:
+    # 每小时第 7 分钟触发（UTC）。任务内部会自循环 50 分钟，
+    # 配合 15 分钟 TTL 租约，即使 cron 偶发延迟也不会断保
+    - cron: "7 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "运行模式: loop / once / status / release"
+        default: "loop"
+        type: string
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run keepalive
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+          INSTABOX_API_KEY_2: ${{ secrets.INSTABOX_API_KEY_2 }}
+          INSTABOX_API_KEY_3: ${{ secrets.INSTABOX_API_KEY_3 }}
+          INSTABOX_MACHINE: ${{ vars.INSTABOX_MACHINE }}
+          INSTABOX_LEASE: ${{ vars.INSTABOX_LEASE }}
+          INSTABOX_LEASE_TTL: ${{ vars.INSTABOX_LEASE_TTL }}
+          INSTABOX_RENEW_EVERY: ${{ vars.INSTABOX_RENEW_EVERY }}
+          INSTABOX_ROTATE_BEFORE_MIN: ${{ vars.INSTABOX_ROTATE_BEFORE_MIN }}
+          INSTABOX_KEEP_WINDOW: ${{ vars.INSTABOX_KEEP_WINDOW }}
+        run: python3 keepalive.py "${{ inputs.mode || 'loop' }}" 50
+
+      - name: 防止 GitHub 60 天不活跃停用定时任务
+        run: |
+          LAST=$(git log -1 --format=%ct)
+          NOW=$(date +%s)
+          if [ $((NOW - LAST)) -gt 4320000 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keepalive ping $(date -u +%F)"
+            git push
+          else
+            echo "最近 50 天内有提交，无需保号提交"
+          fi
