@@ -1,10 +1,8 @@
 name: instabox-keepalive
 
 on:
-  schedule:
-    # 每小时第 7 分钟触发（UTC）。任务内部会自循环 50 分钟，
-    # 配合 15 分钟 TTL 租约，即使 cron 偶发延迟也不会断保
-    - cron: "7 * * * *"
+  # 定时任务已迁移到 cron-job.org 外部触发（每小时第 17 分钟，mode=loop）
+  # 避免 GitHub 内置 schedule 在高负载时延迟/丢弃
   workflow_dispatch:
     inputs:
       mode:
