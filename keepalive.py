@@ -478,8 +478,11 @@ def _main():
             f"（exec 使用探针 + 续租 + 低额度轮换）")
         while time.time() < deadline:
             run_once()
-            if time.time() + RENEW_EVERY < deadline:
-                time.sleep(min(RENEW_EVERY, deadline - time.time()))
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            # 始终 sleep：剩余不足一个周期时只睡到 deadline，避免末尾空转刷 API
+            time.sleep(min(RENEW_EVERY, remaining))
     else:
         print(f"未知模式: {mode}（可用: loop/once/status/release/diag/rotate）", file=sys.stderr)
         sys.exit(2)
