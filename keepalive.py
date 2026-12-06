@@ -55,7 +55,7 @@ LEASE_TTL = _env_int("INSTABOX_LEASE_TTL", 900)       # 30-3600 秒
 RENEW_EVERY = _env_int("INSTABOX_RENEW_EVERY", 300)   # 5 分钟一轮：30 分钟窗口内 >=5 次使用
 AUTO_RESUME = _env("INSTABOX_AUTO_RESUME", "1") == "1"
 # 剩余额度低于此值就主动 suspend->resume（无冷却重置）。留足余量给轮换操作。
-ROTATE_BEFORE_MIN = _env_int("INSTABOX_ROTATE_BEFORE_MIN", 15)
+ROTATE_BEFORE_MIN = _env_int("INSTABOX_ROTATE_BEFORE_MIN", 40)  # 剩余额度低于此值即主动轮换，给 suspend->resume 留足余量，避免撞 480min 硬顶
 USE_CMD = _env("INSTABOX_USE_CMD", "true")            # 产生"真实使用"的轻量命令
 KEEP_WINDOW = _env("INSTABOX_KEEP_WINDOW", "")        # 北京时间小时, 如 9-23
 POLL_GAP = _env_int("INSTABOX_WAKE_GAP", 5)
@@ -64,16 +64,22 @@ POLL_TRIES = _env_int("INSTABOX_WAKE_TRIES", 12)
 BEIJING_TZ = timezone(timedelta(hours=8))
 
 
-def http(method, path, key, body=None, timeout=30):
+def http(method, path, key, body=None, timeout=30, idem=False):
+    """idem=True 时自动附加唯一 Idempotency-Key（start/stop/suspend/resume/wake 等
+    状态变更端点强制要求，缺失会返回 400 bad_request）。"""
+    headers = {
+        "X-API-Key": key,
+        "Content-Type": "application/json",
+        "User-Agent": "instabox-keepalive-pro/2.0",
+    }
+    if idem:
+        import uuid
+        headers["Idempotency-Key"] = uuid.uuid4().hex
     req = urllib.request.Request(
         API_BASE + path,
         data=json.dumps(body).encode() if body is not None else None,
         method=method,
-        headers={
-            "X-API-Key": key,
-            "Content-Type": "application/json",
-            "User-Agent": "instabox-keepalive-pro/2.0",
-        },
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -203,31 +209,38 @@ def release_lease(key, mid):
 
 
 def wake_machine(key, mid, state):
-    """机器被挂起/停止时唤醒。手动暂停的机器必须 resume/start，wake 无效。"""
+    """机器被挂起/停止时唤醒。手动暂停的机器必须 resume/start，wake 无效。
+    注意：start/resume 都要求 Idempotency-Key，否则 400 bad_request。"""
     if state == "stopped":
-        code, body = http("POST", f"/v1/machines/{mid}/start", key)
+        code, body = http("POST", f"/v1/machines/{mid}/start", key, idem=True)
     else:
-        code, body = http("POST", f"/v1/machines/{mid}/resume", key)
+        code, body = http("POST", f"/v1/machines/{mid}/resume", key, idem=True)
         if code not in (200, 201, 202):
-            code, body = http("POST", f"/v1/machines/{mid}/start", key)
+            code, body = http("POST", f"/v1/machines/{mid}/start", key, idem=True)
     log(f"  [{mid}] 唤醒 -> {code} {body[:120]}")
+    if code not in (200, 201, 202):
+        return None
     return wait_state(key, mid, {"running"})
 
 
 def rotate_machine(key, mid):
-    """主动 suspend->resume：手动暂停无冷却、重置阶梯计数与 runStartedAt 计时。"""
+    """主动 suspend->resume：手动暂停无冷却、重置阶梯计数与 runStartedAt 计时。
+    所有状态变更端点都要 Idempotency-Key；任一失败立即中止，避免半吊子状态导致空转。"""
     log(f"  [{mid}] 剩余额度不足，主动 suspend->resume 重置计时（无冷却）")
-    code, body = http("POST", f"/v1/machines/{mid}/suspend", key)
+    code, body = http("POST", f"/v1/machines/{mid}/suspend", key, idem=True)
     log(f"  [{mid}] suspend -> {code} {body[:120]}")
     if code not in (200, 201, 202):
-        # 兼容可能的 /pause 端点
-        code, body = http("POST", f"/v1/machines/{mid}/pause", key)
-        log(f"  [{mid}] pause -> {code} {body[:120]}")
-    wait_state(key, mid, {"suspended", "stopped"}, tries=8)
-    code, body = http("POST", f"/v1/machines/{mid}/resume", key)
+        return None  # suspend 失败不改变任何状态，直接放弃本轮
+    if not wait_state(key, mid, {"suspended", "stopped"}, tries=8):
+        log(f"  [{mid}] ⚠️ suspend 后未进入暂停态，中止轮换")
+        return None
+    code, body = http("POST", f"/v1/machines/{mid}/resume", key, idem=True)
     if code not in (200, 201, 202):
-        code, body = http("POST", f"/v1/machines/{mid}/start", key)
+        code, body = http("POST", f"/v1/machines/{mid}/start", key, idem=True)
     log(f"  [{mid}] resume -> {code} {body[:120]}")
+    if code not in (200, 201, 202):
+        log(f"  [{mid}] ⚠️ resume 失败，机器可能停在暂停态，下轮会尝试唤醒")
+        return None
     m = wait_state(key, mid, {"running"})
     if m:
         log(f"  [{mid}] ✅ 轮换完成，计时已重置")
