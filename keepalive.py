@@ -54,8 +54,9 @@ LEASE_NAME = _env("INSTABOX_LEASE", "keepalive")
 LEASE_TTL = _env_int("INSTABOX_LEASE_TTL", 900)       # 30-3600 秒
 RENEW_EVERY = _env_int("INSTABOX_RENEW_EVERY", 300)   # 5 分钟一轮：30 分钟窗口内 >=5 次使用
 AUTO_RESUME = _env("INSTABOX_AUTO_RESUME", "1") == "1"
-# 剩余额度低于此值就主动 suspend->resume（无冷却重置）。留足余量给轮换操作。
-ROTATE_BEFORE_MIN = _env_int("INSTABOX_ROTATE_BEFORE_MIN", 40)  # 剩余额度低于此值即主动轮换，给 suspend->resume 留足余量，避免撞 480min 硬顶
+# 剩余额度低于此值时提示轮换（默认只提示、不自动执行，避免未经确认就暂停用户的机器）
+ROTATE_BEFORE_MIN = _env_int("INSTABOX_ROTATE_BEFORE_MIN", 40)
+AUTO_ROTATE = _env("INSTABOX_AUTO_ROTATE", "0") == "1"  # 默认关闭：轮换会让控制台显示"暂停"，须用户确认后才开启
 USE_CMD = _env("INSTABOX_USE_CMD", "true")            # 产生"真实使用"的轻量命令
 KEEP_WINDOW = _env("INSTABOX_KEEP_WINDOW", "")        # 北京时间小时, 如 9-23
 POLL_GAP = _env_int("INSTABOX_WAKE_GAP", 5)
@@ -280,20 +281,26 @@ def handle_machine(key, acct_no, m):
         state = "running"
         rem = remaining_run_sec(m)
 
-    # 保险 3：剩余额度不足 -> 主动轮换（无冷却重置）
+    # 保险 3：剩余额度不足 -> 轮换
+    # 默认 AUTO_ROTATE=0：只记录建议，不真的 suspend（避免未经确认就暂停用户机器）
+    # 只有显式开启 AUTO_ROTATE=1 或手动跑 rotate 模式时才会执行
     if rem is not None and rem < ROTATE_BEFORE_MIN * 60:
-        log(f"  [{mid}] 剩余 {int(rem / 60)}min < {ROTATE_BEFORE_MIN}min，触发主动轮换")
-        old_started = m.get("runStartedAt")
-        r = rotate_machine(key, mid)
-        if r:
-            m = get_machine(key, mid) or r
-            mid = machine_id(m)
-            rem = remaining_run_sec(m)
-            new_started = m.get("runStartedAt")
-            if old_started and new_started == old_started:
-                log(f"  [{mid}] ⚠️ 轮换后 runStartedAt 未变化，请检查日志")
-            else:
-                log(f"  [{mid}] 轮换成功，新 runStartedAt={new_started}")
+        if not AUTO_ROTATE:
+            log(f"  [{mid}] 剩余 {int(rem / 60)}min < {ROTATE_BEFORE_MIN}min，"
+                f"【建议轮换】但 AUTO_ROTATE=0，未自动执行（如需轮换请手动确认后运行 rotate 模式）")
+        else:
+            log(f"  [{mid}] 剩余 {int(rem / 60)}min < {ROTATE_BEFORE_MIN}min，触发主动轮换")
+            old_started = m.get("runStartedAt")
+            r = rotate_machine(key, mid)
+            if r:
+                m = get_machine(key, mid) or r
+                mid = machine_id(m)
+                rem = remaining_run_sec(m)
+                new_started = m.get("runStartedAt")
+                if old_started and new_started == old_started:
+                    log(f"  [{mid}] ⚠️ 轮换后 runStartedAt 未变化，请检查日志")
+                else:
+                    log(f"  [{mid}] 轮换成功，新 runStartedAt={new_started}")
 
     # 保险 1：产生真实使用（驱动平台延长上限）—— 这是防 max-run 的核心
     uc, ub = touch_usage(key, mid)
@@ -374,6 +381,31 @@ def run_once():
         sys.exit(1)
 
 
+def run_rotate():
+    """手动轮换模式：只对每台目标机器执行一次 suspend->resume 重置计时。
+    这是唯一会真正暂停机器的入口，须由用户确认后显式运行。"""
+    for acct in collect_accounts():
+        log(f"账号 {acct['no']}（key=ibk_...{acct['key'][-4:]}）")
+        try:
+            machines = list_machines(acct["key"])
+        except RuntimeError as e:
+            log(f"列机器失败: {e}")
+            continue
+        for m in pick_machines(machines, acct["machine"]):
+            mid = machine_id(m)
+            detail = get_machine(acct["key"], mid) or m
+            state = (detail.get("state") or "unknown").lower()
+            rem = remaining_run_sec(detail)
+            rem_str = f"{int(rem / 60)}min" if rem is not None else "?"
+            log(f"  [{mid}] 当前 state={state} 上限={detail.get('maxRunMinutes', '?')}min 剩余={rem_str}")
+            if state != "running":
+                log(f"  [{mid}] 非 running 态，跳过轮换")
+                continue
+            r = rotate_machine(acct["key"], mid)
+            log(f"  [{mid}] 轮换结果: {'成功' if r else '失败'}")
+    log("手动轮换完成")
+
+
 def run_status():
     for acct in collect_accounts():
         log(f"账号 {acct['no']}")
@@ -437,6 +469,8 @@ def _main():
         run_once()
     elif mode == "diag":
         run_diag()
+    elif mode == "rotate":
+        run_rotate()
     elif mode == "loop":
         minutes = float(sys.argv[2]) if len(sys.argv) > 2 else 50
         deadline = time.time() + minutes * 60
@@ -447,7 +481,7 @@ def _main():
             if time.time() + RENEW_EVERY < deadline:
                 time.sleep(min(RENEW_EVERY, deadline - time.time()))
     else:
-        print(f"未知模式: {mode}（可用: loop/once/status/release/diag）", file=sys.stderr)
+        print(f"未知模式: {mode}（可用: loop/once/status/release/diag/rotate）", file=sys.stderr)
         sys.exit(2)
 
 
