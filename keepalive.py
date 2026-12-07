@@ -54,9 +54,11 @@ LEASE_NAME = _env("INSTABOX_LEASE", "keepalive")
 LEASE_TTL = _env_int("INSTABOX_LEASE_TTL", 900)       # 30-3600 秒
 RENEW_EVERY = _env_int("INSTABOX_RENEW_EVERY", 300)   # 5 分钟一轮：30 分钟窗口内 >=5 次使用
 AUTO_RESUME = _env("INSTABOX_AUTO_RESUME", "1") == "1"
-# 剩余额度低于此值时提示轮换（默认只提示、不自动执行，避免未经确认就暂停用户的机器）
+# 剩余额度低于此值时主动轮换（用户 2026-12-07 确认开启：避免触顶 480min 进入阶梯冷却）
 ROTATE_BEFORE_MIN = _env_int("INSTABOX_ROTATE_BEFORE_MIN", 40)
-AUTO_ROTATE = _env("INSTABOX_AUTO_ROTATE", "0") == "1"  # 默认关闭：轮换会让控制台显示"暂停"，须用户确认后才开启
+# 默认开启：剩余<40min 时 suspend->resume（手动暂停无冷却、重置计时与阶梯计数）。
+# 轮换期间控制台会短暂显示"暂停"（约10秒）后自动恢复，属正常现象。
+AUTO_ROTATE = _env("INSTABOX_AUTO_ROTATE", "1") == "1"
 USE_CMD = _env("INSTABOX_USE_CMD", "true")            # 产生"真实使用"的轻量命令
 KEEP_WINDOW = _env("INSTABOX_KEEP_WINDOW", "")        # 北京时间小时, 如 9-23
 POLL_GAP = _env_int("INSTABOX_WAKE_GAP", 5)
@@ -282,8 +284,8 @@ def handle_machine(key, acct_no, m):
         rem = remaining_run_sec(m)
 
     # 保险 3：剩余额度不足 -> 轮换
-    # 默认 AUTO_ROTATE=0：只记录建议，不真的 suspend（避免未经确认就暂停用户机器）
-    # 只有显式开启 AUTO_ROTATE=1 或手动跑 rotate 模式时才会执行
+    # AUTO_ROTATE=1：剩余额度低时主动 suspend->resume 重置计时（避免触顶480min进阶梯冷却）
+    # AUTO_ROTATE=0：只记录建议，不真的 suspend（用户未授权暂停机器时）
     if rem is not None and rem < ROTATE_BEFORE_MIN * 60:
         if not AUTO_ROTATE:
             log(f"  [{mid}] 剩余 {int(rem / 60)}min < {ROTATE_BEFORE_MIN}min，"
